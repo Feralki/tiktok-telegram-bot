@@ -14,13 +14,18 @@ Required environment variables (Render -> Environment):
 
 Optional environment variables (change these instead of editing code):
   CHECK_EVERY_SEC     default 60   seconds between checks of each account
-  CHECK_BATCH         default 8    how many latest videos to look at per check
+  CHECK_BATCH         default 12   how many latest videos to look at per check
   CHECK_CONCURRENCY   default 2    yt-dlp account checks running at once
   STAGGER_CHECKS      default 1    1 = spread checks across the interval
   BACKGROUND_CONCURRENCY default 1 yt-dlp downloads/deletion checks at once
-  FLAT_PLAYLIST       default 0    set to 1 to test a faster listing mode
+  FLAT_PLAYLIST       default 1    1 = get the list in 1-2 TikTok requests.
+                                   0 = old way, which also opens every video
+                                   in the list (about 10 requests)
   MAX_NEW_VIDEO_AGE_HOURS default 24  never announce a "new" video older than
-                                   this (0 = no limit)
+                                   this (0 = no limit). After downtime it
+                                   looks back to the last good check instead
+  STUCK_ALERT_HOURS   default 2    warn on Telegram when an account can't be
+                                   checked for this many hours
 
 Saved memory (so restarts do not forget anything) - optional, free:
   UPSTASH_REDIS_REST_URL     from your Upstash database page
@@ -36,15 +41,52 @@ Render start command must be:  python main.py
 (not gunicorn, or the background workers never start)
 """
 
+import io
 import os
 import time
 import json
+import re
 import shutil
 import hmac
 import tempfile
 import threading
 import subprocess
+import sys
+import contextlib
 from concurrent.futures import ThreadPoolExecutor
+
+
+def ytdlp_worker_main():
+    """
+    Runs in its own process ("python main.py --ytdlp-worker"). Keeps yt-dlp
+    loaded and runs one job per input line, because starting yt-dlp from
+    scratch each time is most of the work on Render's slow free CPU.
+    """
+    import yt_dlp
+
+    replies = os.fdopen(os.dup(1), "w", encoding="utf-8")
+
+    for line in sys.stdin:
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                yt_dlp.main(json.loads(line))
+            except SystemExit as e:
+                code = e.code if isinstance(e.code, int) else int(bool(e.code))
+            except BaseException as e:
+                code = 1
+                err.write(f"ERROR: {type(e).__name__}: {e}")
+
+        replies.write(json.dumps([code, out.getvalue(), err.getvalue()]) + "\n")
+        replies.flush()
+
+
+# Must be before the settings below, which the worker doesn't need.
+if __name__ == "__main__" and "--ytdlp-worker" in sys.argv:
+    ytdlp_worker_main()
+    sys.exit(0)
 
 import requests
 from flask import Flask, request, jsonify
@@ -73,9 +115,9 @@ USERNAMES = [
 
 # --- Checking for new videos ---
 CHECK_EVERY_SEC = env_int("CHECK_EVERY_SEC", 60)
-CHECK_BATCH = env_int("CHECK_BATCH", 8)
+CHECK_BATCH = env_int("CHECK_BATCH", 12)
 ACCOUNT_CHECK_TIMEOUT_SEC = 120
-USE_FLAT_PLAYLIST = os.environ.get("FLAT_PLAYLIST", "0") == "1"
+USE_FLAT_PLAYLIST = os.environ.get("FLAT_PLAYLIST", "1") == "1"
 
 # 1 (default) = spread the checks evenly across the interval.
 # 0 = all accounts are checked at the same moment each cycle.
@@ -122,6 +164,16 @@ DELETE_CHECK_EVERY_SEC = 600
 DELETE_CHECK_MAX_PER_CYCLE = 10
 DELETE_CHECK_DELAY_SEC = 3
 DELETE_FAIL_THRESHOLD = 3
+# When a video looks deleted, re-check it this soon to confirm.
+DELETE_CONFIRM_DELAY_SEC = 30
+# A recent video missing from the account's list is checked right away,
+# but the same video at most this often.
+MISSING_RECHECK_SEC = 300
+
+# --- Going easy on TikTok when it blocks us ---
+# After repeated failed checks an account is checked less and less often,
+# up to this long between tries. One good check returns it to normal.
+MAX_BACKOFF_SEC = 900
 UNKNOWN_FAIL_THRESHOLD = 30
 
 # --- State ---
@@ -142,6 +194,16 @@ REDIS_SYNC_EVERY_SEC = env_int("REDIS_SYNC_EVERY_SEC", 10)
 # Redis at most this often per account. Real changes (new video,
 # delivery result, deletion alert) are copied within seconds.
 REDIS_LAZY_SYNC_SEC = env_int("REDIS_LAZY_SYNC_SEC", 1800)
+
+# --- Catch-up and warnings ---
+# The time of each account's last good check is saved, so posts made
+# while the bot was off (or TikTok was blocking it) are still announced.
+CATCH_UP_MARGIN_HOURS = 1
+LAST_OK_SAVE_EVERY_SEC = 300
+# Mention downtime in the startup message if it was longer than this.
+OFFLINE_NOTICE_SEC = 1800
+# Warn on Telegram if an account can't be checked for this long.
+STUCK_ALERT_HOURS = env_int("STUCK_ALERT_HOURS", 2)
 
 os.makedirs(STATE_DIR, exist_ok=True)
 
@@ -190,10 +252,34 @@ LAST_PUSH = {}
 STATE_DIRTY_LOCK = threading.Lock()
 PUSH_BLOCKED = set()
 
+# username -> time of the last successful check
+LAST_OK = {}
+LAST_OK_LOCK = threading.Lock()
+
+# username -> failed checks in a row
+FAILS = {}
+
+# username -> TikTok's own account ID. Once known, a check skips loading
+# the profile page, so it is a single request.
+CHANNEL_IDS = {}
+
+# username -> (newest list from the last good check: ids, urls)
+LATEST = {}
+
+# Deletion checks are paused until this time after a block is spotted.
+DELETE_PAUSED_UNTIL = [0.0]
+LAST_OK_BLOCKED = threading.Event()   # set if the saved times couldn't load
+STARTED_AT = time.time()
+
 
 # ============================================================
 # TELEGRAM
 # ============================================================
+
+def hide_token(value):
+    """Keeps the bot token out of the logs."""
+    return str(value).replace(BOT_TOKEN, "***")
+
 
 def tg_send_text(text):
     try:
@@ -214,17 +300,67 @@ def tg_send_text(text):
             )
         return response.ok
     except Exception as e:
-        print(f"[telegram] send text failed: {e}", flush=True)
+        print(f"[telegram] send text failed: {hide_token(e)}", flush=True)
         return False
+
+
+class StreamedVideoForm:
+    """
+    Telegram upload form that reads the video from disk in small pieces.
+    requests' own files= option loads the whole video into memory twice,
+    which can push the bot over Render's free memory limit.
+    """
+
+    def __init__(self, video_file, filename, fields):
+        boundary = os.urandom(16).hex()
+        self.content_type = f"multipart/form-data; boundary={boundary}"
+
+        head = "".join(
+            f'--{boundary}\r\nContent-Disposition: form-data; '
+            f'name="{name}"\r\n\r\n{value}\r\n'
+            for name, value in fields.items()
+        )
+        head += (
+            f'--{boundary}\r\nContent-Disposition: form-data; '
+            f'name="video"; filename="{filename}"\r\n'
+            f'Content-Type: application/octet-stream\r\n\r\n'
+        )
+        head = head.encode("utf-8")
+        tail = f"\r\n--{boundary}--\r\n".encode()
+
+        self._parts = [io.BytesIO(head), video_file, io.BytesIO(tail)]
+        self._length = (
+            len(head) + os.fstat(video_file.fileno()).st_size + len(tail)
+        )
+
+    def __len__(self):
+        return self._length
+
+    def read(self, size=65536):
+        if size is None or size < 0:
+            size = 65536
+        while self._parts:
+            chunk = self._parts[0].read(size)
+            if chunk:
+                return chunk
+            self._parts.pop(0)
+        return b""
+
+    def __iter__(self):
+        return iter(self.read, b"")
 
 
 def tg_send_video(path, caption=""):
     try:
         with open(path, "rb") as f:
+            form = StreamedVideoForm(
+                f, os.path.basename(path),
+                {"chat_id": CHAT_ID, "caption": caption},
+            )
             response = requests.post(
                 f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo",
-                data={"chat_id": CHAT_ID, "caption": caption},
-                files={"video": f},
+                data=form,
+                headers={"Content-Type": form.content_type},
                 timeout=UPLOAD_TIMEOUT_SEC,
             )
         if not response.ok:
@@ -235,8 +371,97 @@ def tg_send_video(path, caption=""):
             )
         return response.ok
     except Exception as e:
-        print(f"[telegram] send video failed: {e}", flush=True)
+        print(f"[telegram] send video failed: {hide_token(e)}", flush=True)
         return False
+
+
+# ============================================================
+# YT-DLP RUNNER
+# ============================================================
+
+# Each worker is replaced after this many jobs, to keep memory low.
+WORKER_MAX_JOBS = 100
+IDLE_WORKERS = []
+IDLE_WORKERS_LOCK = threading.Lock()
+
+
+class YtdlpWorker:
+    def __init__(self):
+        self.jobs = 0
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("BOT_TOKEN", "ADMIN_KEY",
+                            "UPSTASH_REDIS_REST_TOKEN")}
+        self.process = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--ytdlp-worker"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, encoding="utf-8", env=env,
+        )
+
+    def alive(self):
+        return self.process.poll() is None
+
+    def close(self):
+        self.process.kill()
+        self.process.wait()
+        self.process.stdin.close()
+        self.process.stdout.close()
+
+    def run(self, args, timeout):
+        timed_out = threading.Event()
+
+        def stop():
+            timed_out.set()
+            self.process.kill()
+
+        timer = threading.Timer(timeout, stop)
+        timer.daemon = True
+        timer.start()
+        try:
+            self.process.stdin.write(json.dumps(args) + "\n")
+            self.process.stdin.flush()
+            reply = self.process.stdout.readline()
+        finally:
+            timer.cancel()
+
+        if timed_out.is_set():
+            raise subprocess.TimeoutExpired("yt-dlp", timeout)
+        if not reply:
+            raise RuntimeError("yt-dlp worker stopped unexpectedly")
+
+        self.jobs += 1
+        return json.loads(reply)
+
+
+def run_ytdlp(args, timeout, check=False):
+    """Runs yt-dlp with these arguments, like subprocess.run would."""
+    with IDLE_WORKERS_LOCK:
+        worker = IDLE_WORKERS.pop() if IDLE_WORKERS else None
+
+    if worker and not worker.alive():
+        worker.close()
+        worker = None
+
+    worker = worker or YtdlpWorker()
+    healthy = False
+
+    try:
+        code, out, err = worker.run(args, timeout)
+        healthy = worker.jobs < WORKER_MAX_JOBS
+    except OSError as e:
+        if worker.alive():
+            raise
+        raise RuntimeError(f"yt-dlp worker stopped: {e}")
+    finally:
+        if healthy:
+            with IDLE_WORKERS_LOCK:
+                IDLE_WORKERS.append(worker)
+        else:
+            worker.close()
+
+    if check and code:
+        raise subprocess.CalledProcessError(code, "yt-dlp", out, err)
+
+    return subprocess.CompletedProcess(args, code, out, err)
 
 
 # ============================================================
@@ -248,7 +473,6 @@ def download_video(url):
     out = os.path.join(tmpdir, "%(id)s.%(ext)s")
 
     cmd = [
-        "python3", "-m", "yt_dlp",
         "-o", out,
         "-f", "best[ext=mp4]/best",
         "--user-agent", "Mozilla/5.0",
@@ -257,13 +481,7 @@ def download_video(url):
 
     try:
         with BACKGROUND_SEMAPHORE:
-            subprocess.run(
-                cmd,
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=DOWNLOAD_TIMEOUT_SEC,
-            )
+            run_ytdlp(cmd, DOWNLOAD_TIMEOUT_SEC, check=True)
 
         for name in os.listdir(tmpdir):
             if name.lower().endswith((".mp4", ".webm", ".mkv")):
@@ -558,6 +776,108 @@ def sync_dirty_states():
         LAST_PUSH[username] = time.time()
 
 
+def last_ok_key():
+    return f"{REDIS_KEY_PREFIX}__last_ok__"
+
+
+def load_last_ok():
+    """Loads the saved last-check times. Runs once at startup."""
+    if not REDIS_ENABLED:
+        return
+
+    for attempt in range(1, 4):
+        try:
+            text = redis_command("GET", last_ok_key())
+            saved = json.loads(text) if text else {}
+            with LAST_OK_LOCK:
+                for username in USERNAMES:
+                    if username in saved:
+                        LAST_OK[username] = float(saved[username])
+            return
+        except Exception as e:
+            print(f"[memory] last-check times attempt {attempt}/3 "
+                  f"failed: {e}", flush=True)
+            time.sleep(2 * attempt)
+
+    # Don't overwrite the saved times with an empty start.
+    LAST_OK_BLOCKED.set()
+
+
+def save_last_ok():
+    if not REDIS_ENABLED or LAST_OK_BLOCKED.is_set():
+        return
+    with LAST_OK_LOCK:
+        text = json.dumps(LAST_OK)
+    redis_command("SET", last_ok_key(), text)
+
+
+def format_duration(seconds):
+    hours = seconds / 3600
+    if hours >= 48:
+        return f"{hours / 24:.0f} days"
+    if hours >= 2:
+        return f"{hours:.0f} hours"
+    return f"{seconds / 60:.0f} minutes"
+
+
+def stuck_accounts(now=None):
+    """Accounts with no successful check for STUCK_ALERT_HOURS."""
+    now = now or time.time()
+    limit = STUCK_ALERT_HOURS * 3600
+    with LAST_OK_LOCK:
+        return {
+            u for u in USERNAMES
+            if now - max(LAST_OK.get(u, 0), STARTED_AT) > limit
+        }
+
+
+def stuck_message(new, recovered):
+    lines = []
+    if new:
+        names = ", ".join("@" + u for u in sorted(new))
+        lines.append(
+            f"⚠️ I haven't been able to check {names} for over "
+            f"{STUCK_ALERT_HOURS} hours."
+        )
+        if len(new) == len(USERNAMES):
+            lines.append(
+                "It's every account, so TikTok is probably blocking me or "
+                "changed something. I've slowed down and will catch up when "
+                "it works again. If it doesn't clear in a day, "
+                "on Render try Manual Deploy > Clear build cache & deploy, "
+                "which updates the TikTok tool."
+            )
+        else:
+            lines.append("The account may be private, renamed or removed.")
+    if recovered:
+        names = ", ".join("@" + u for u in sorted(recovered))
+        lines.append(f"✅ Checking {names} works again.")
+    return "\n".join(lines)
+
+
+def health_worker():
+    """Saves last-check times and warns when accounts stop working."""
+    STATE_READY.wait()
+    alerted = set()
+
+    while True:
+        time.sleep(LAST_OK_SAVE_EVERY_SEC)
+
+        try:
+            save_last_ok()
+        except Exception as e:
+            print(f"[memory] saving last-check times failed: {e}", flush=True)
+
+        try:
+            stuck = stuck_accounts()
+            if stuck != alerted and tg_send_text(
+                stuck_message(stuck - alerted, alerted - stuck)
+            ):
+                alerted = stuck
+        except Exception as e:
+            print(f"[health] error: {e}", flush=True)
+
+
 def state_sync_worker():
     STATE_READY.wait()
 
@@ -586,9 +906,14 @@ def latest_items(username, timing=None):
     if timing is None:
         timing = {}
 
-    url = f"https://www.tiktok.com/@{username}"
+    channel_id = CHANNEL_IDS.get(username) if USE_FLAT_PLAYLIST else None
 
-    cmd = ["python3", "-m", "yt_dlp", "-j"]
+    if channel_id:
+        url = f"tiktokuser:{channel_id}"
+    else:
+        url = f"https://www.tiktok.com/@{username}"
+
+    cmd = ["-j"]
     if USE_FLAT_PLAYLIST:
         cmd.append("--flat-playlist")
     cmd += [
@@ -605,13 +930,7 @@ def latest_items(username, timing=None):
             start = time.time()
             timing["waited"] = start - queued_at
 
-            p = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=ACCOUNT_CHECK_TIMEOUT_SEC,
-                check=True,
-            )
+            p = run_ytdlp(cmd, ACCOUNT_CHECK_TIMEOUT_SEC, check=True)
 
         timing["ran"] = time.time() - start
 
@@ -624,10 +943,14 @@ def latest_items(username, timing=None):
                 continue
 
             vid_id = obj.get("id")
-            vid_url = obj.get("webpage_url") or obj.get("url")
+            vid_url = f"https://www.tiktok.com/@{username}/video/{vid_id}"
             title = obj.get("title") or ""
 
-            if vid_id and vid_url:
+            found_id = str(obj.get("channel_id") or "")
+            if re.fullmatch(r"MS4wLjABAAAA[\w-]{64}", found_id):
+                CHANNEL_IDS[username] = found_id
+
+            if vid_id:
                 items.append({
                     "id": str(vid_id),
                     "url": vid_url,
@@ -687,9 +1010,15 @@ REMOVED_PHRASES = [
 
 
 def video_still_exists(url):
-    """Returns "exists", "deleted" or "unknown"."""
+    """
+    Returns "exists", "refused" or "unknown".
+
+    "refused" means TikTok wouldn't show this video. That can be a deleted
+    video OR a block: TikTok uses the same answer (status 10204, which
+    yt-dlp words as "Your IP address is blocked") for both, so
+    confirm_deletion has to work out which one it is.
+    """
     cmd = [
-        "python3", "-m", "yt_dlp",
         "-j",
         "--user-agent", "Mozilla/5.0",
         url,
@@ -697,12 +1026,7 @@ def video_still_exists(url):
 
     try:
         with BACKGROUND_SEMAPHORE:
-            p = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+            p = run_ytdlp(cmd, 30)
     except Exception:
         return "unknown"
 
@@ -711,12 +1035,165 @@ def video_still_exists(url):
 
     err = ((p.stderr or "") + "\n" + (p.stdout or "")).lower()
 
-    if any(phrase in err for phrase in REMOVED_PHRASES):
-        return "deleted"
+    # Status 0 or below is a broken answer, not a missing video.
+    if re.search(r"status code (0|-\d+)\b", err):
+        return "unknown"
+
+    if "ip address is blocked" in err or any(
+        phrase in err for phrase in REMOVED_PHRASES
+    ):
+        return "refused"
 
     # Private accounts, rate limits, blocks, etc. are not proof
     # that the video was deleted.
     return "unknown"
+
+
+def tiktok_blocking():
+    """True after a spotted block, or when half the accounts keep failing."""
+    if time.time() < DELETE_PAUSED_UNTIL[0]:
+        return True
+    failing = sum(1 for u in USERNAMES if FAILS.get(u, 0) >= 2)
+    return failing >= max(1, (len(USERNAMES) + 1) // 2)
+
+
+def next_interval(username):
+    """Seconds until the next check; grows while checks keep failing."""
+    fails = FAILS.get(username, 0)
+    if fails < 2:
+        return CHECK_EVERY_SEC
+    return max(
+        CHECK_EVERY_SEC,
+        min(MAX_BACKOFF_SEC, CHECK_EVERY_SEC * 2 ** min(fails - 1, 10)),
+    )
+
+
+def confirm_deletion(username, video_id, url):
+    """
+    Returns "exists", "deleted", "blocked" or "unknown".
+
+    A refused video only counts as deleted if another video from the same
+    account still opens (so we aren't blocked), it isn't in the account's
+    newest list, and it is refused DELETE_FAIL_THRESHOLD times in a row.
+    """
+    result = video_still_exists(url)
+    if result != "refused":
+        return result
+
+    latest = LATEST.get(username, {})
+    if video_id in latest:
+        return "exists"
+
+    # The newest video that isn't this one.
+    others = sorted((i for i in latest if i.isdigit()), key=int, reverse=True)
+    if not others:
+        return "blocked"
+
+    if video_still_exists(latest[others[0]]) != "exists":
+        DELETE_PAUSED_UNTIL[0] = time.time() + MAX_BACKOFF_SEC
+        print(f"[delete] @{username}: other videos are refused too, so this "
+              f"looks like a block; pausing deletion checks", flush=True)
+        return "blocked"
+
+    for _ in range(DELETE_FAIL_THRESHOLD - 1):
+        time.sleep(DELETE_CONFIRM_DELAY_SEC)
+        result = video_still_exists(url)
+        if result != "refused":
+            return result
+
+    return "deleted"
+
+
+def check_one_deletion(username, video_id, url):
+    """Checks one video and sends the alert if it is gone."""
+    result = confirm_deletion(username, video_id, url)
+    alert = None
+
+    with STATE_LOCKS[username]:
+        state = _load_state_unlocked(username)
+
+        for entry in state:
+            if entry.get("id") == video_id:
+                if entry.get("deleted"):
+                    return
+                alert = apply_deletion_result(entry, result, username)
+                _save_state_unlocked(username, state, urgent=bool(alert))
+                break
+
+    # If Telegram didn't get the alert, undo it so it is tried again.
+    if alert and not tg_send_text(alert):
+        with STATE_LOCKS[username]:
+            state = _load_state_unlocked(username)
+            for entry in state:
+                if entry.get("id") == video_id:
+                    entry["deleted"] = False
+                    _save_state_unlocked(username, state)
+                    break
+
+
+MISSING_CHECKED = {}   # video id -> time of its last quick check
+
+
+def find_missing_videos(items, state):
+    """
+    Announced videos that should be in the newest list but aren't.
+    Up to 3 listed videos can be old pinned ones, so those are ignored
+    when working out how far back the list goes.
+    """
+    listed = set()
+    for item in items:
+        try:
+            listed.add(int(item["id"]))
+        except ValueError:
+            return []
+
+    if len(listed) < 5:
+        return []
+
+    oldest = sorted(listed, reverse=True)[len(listed) - 4]
+
+    return [
+        e for e in state
+        if e.get("announced", True) and not e.get("deleted")
+        and e.get("url") and str(e.get("id")).isdigit()
+        and int(e["id"]) > oldest and int(e["id"]) not in listed
+    ]
+
+
+def check_missing_videos(username, items):
+    """Quickly checks videos that vanished from the account's list."""
+    if tiktok_blocking():
+        return
+
+    now = time.time()
+
+    with STATE_LOCKS[username]:
+        missing = find_missing_videos(items, _load_state_unlocked(username))
+
+    for video_id, checked in list(MISSING_CHECKED.items()):
+        if now - checked > MISSING_RECHECK_SEC:
+            MISSING_CHECKED.pop(video_id, None)
+
+    due = [e for e in missing if e["id"] not in MISSING_CHECKED]
+
+    if not due:
+        return
+
+    for entry in due:
+        MISSING_CHECKED[entry["id"]] = now
+
+    def run():
+        for entry in due:
+            print(f"[delete] @{username} {entry['id']}: missing from the "
+                  f"list; checking now", flush=True)
+            try:
+                check_one_deletion(username, entry["id"], entry["url"])
+            except Exception as e:
+                print(f"[delete] @{username}: error: {e}", flush=True)
+
+    threading.Thread(
+        target=run, daemon=True, name=f"missing-{username}"
+    ).start()
 
 
 def apply_deletion_result(entry, result, username):
@@ -732,14 +1209,14 @@ def apply_deletion_result(entry, result, username):
         return None
 
     if result == "deleted":
-        entry["fail_count"] = entry.get("fail_count", 0) + 1
+        # confirm_deletion has already re-checked this.
+        entry["deleted"] = True
+        print(f"[delete] @{username} {entry['id']}: confirmed deleted",
+              flush=True)
+        return f"🗑️ Video deleted by @{username}\n{title}\n{url}"
 
-        if entry["fail_count"] >= DELETE_FAIL_THRESHOLD:
-            entry["deleted"] = True
-            print(f"[delete] @{username} {entry['id']}: confirmed deleted",
-                  flush=True)
-            return f"🗑️ Video deleted by @{username}\n{title}\n{url}"
-
+    # A block says nothing about the video, so it never counts.
+    if result == "blocked" or tiktok_blocking():
         return None
 
     # result == "unknown"
@@ -1038,7 +1515,27 @@ def process_account(username):
         items = latest_items(username)
 
         if not items:
+            FAILS[username] = FAILS.get(username, 0) + 1
+            if FAILS[username] % 3 == 0:
+                # In case the saved account ID is the problem.
+                CHANNEL_IDS.pop(username, None)
+            if FAILS[username] >= 2:
+                print(f"[check] @{username}: {FAILS[username]} failed checks "
+                      f"in a row; next try in "
+                      f"{next_interval(username)}s", flush=True)
             return
+
+        FAILS[username] = 0
+        checked_at = time.time()
+        LATEST[username] = {i["id"]: i["url"] for i in items}
+
+        check_missing_videos(username, items)
+
+        with LAST_OK_LOCK:
+            previous_ok = LAST_OK.get(username)
+
+        # Videos to announce with just the link (big catch-ups).
+        link_only = set()
 
         with STATE_LOCKS[username]:
             state = _load_state_unlocked(username)
@@ -1066,6 +1563,9 @@ def process_account(username):
                 print(f"[new] @{username}: no saved state; silently "
                       f"recorded {len(items)} existing videos, "
                       f"announced none", flush=True)
+
+                with LAST_OK_LOCK:
+                    LAST_OK[username] = checked_at
                 return
 
             known = {str(e.get("id")) for e in state if e.get("id")}
@@ -1075,6 +1575,15 @@ def process_account(username):
             # Old-video guard: something made days ago that just showed
             # up in the list (pinned, or moved up after a deletion) is
             # not a new post. Record it silently.
+            # If the last good check was longer ago than the limit, look
+            # back to that check instead, so nothing is missed.
+            max_age = MAX_NEW_VIDEO_AGE_HOURS
+            if previous_ok:
+                max_age = max(
+                    max_age,
+                    (checked_at - previous_ok) / 3600 + CATCH_UP_MARGIN_HOURS,
+                )
+
             if MAX_NEW_VIDEO_AGE_HOURS > 0 and new_items:
                 fresh = []
                 stale = []
@@ -1082,7 +1591,7 @@ def process_account(username):
                 for item in new_items:
                     age = video_age_hours(item["id"])
 
-                    if age is not None and age > MAX_NEW_VIDEO_AGE_HOURS:
+                    if age is not None and age > max_age:
                         stale.append((item, age))
                     else:
                         fresh.append(item)
@@ -1106,8 +1615,16 @@ def process_account(username):
 
                 new_items = fresh
 
-            # Backlog guard: announce only the newest few.
-            if len(new_items) > MAX_NEW_ITEMS_PER_CYCLE:
+            # Catching up on several posts: send every link, but only
+            # download the newest few so the bot isn't overloaded.
+            if previous_ok and len(new_items) > MAX_NEW_ITEMS_PER_CYCLE:
+                link_only = {
+                    i["id"] for i in new_items[MAX_NEW_ITEMS_PER_CYCLE:]
+                }
+
+            # Backlog guard (no record of the last check): announce only
+            # the newest few.
+            elif len(new_items) > MAX_NEW_ITEMS_PER_CYCLE:
                 overflow = new_items[MAX_NEW_ITEMS_PER_CYCLE:]
                 new_items = new_items[:MAX_NEW_ITEMS_PER_CYCLE]
 
@@ -1128,6 +1645,8 @@ def process_account(username):
 
                 _save_state_unlocked(username, state)
 
+        all_sent = True
+
         # Send links (oldest first). Network calls happen
         # outside the state lock.
         for item in reversed(new_items):
@@ -1147,6 +1666,7 @@ def process_account(username):
                 print(f"[new] @{username} {video_id}: link send failed "
                       f"after {time.time() - t0:.1f}s; will retry",
                       flush=True)
+                all_sent = False
                 continue
 
             print(f"[new] @{username} {video_id}: link sent in "
@@ -1162,15 +1682,21 @@ def process_account(username):
                 else:
                     state.append(make_entry(
                         video_id, url, title,
-                        video_sent=False,
+                        video_sent=video_id in link_only,
                         last_delete_check=time.time(),
                     ))
                     _save_state_unlocked(username, state)
 
-            if already_saved:
+            if already_saved or video_id in link_only:
                 continue
 
             queue_delivery(username, video_id)
+
+        # Only move the time forward once every link got through, so a
+        # failed one is still picked up next time.
+        if all_sent:
+            with LAST_OK_LOCK:
+                LAST_OK[username] = checked_at
 
     finally:
         ACCOUNT_LOCKS[username].release()
@@ -1202,31 +1728,18 @@ def check_deletions_for_account(username):
         candidates = candidates[:DELETE_CHECK_MAX_PER_CYCLE]
 
         for index, item in enumerate(candidates):
+            if tiktok_blocking():
+                print("[delete] TikTok is blocking checks; pausing deletion "
+                      "checks", flush=True)
+                break
+
             last = item.get("last_delete_check", 0)
 
             # Don't check a video that was only just posted/checked.
             if last and time.time() - last < 120:
                 continue
 
-            result = video_still_exists(item["url"])
-
-            alert = None
-
-            with STATE_LOCKS[username]:
-                state = _load_state_unlocked(username)
-
-                for entry in state:
-                    if entry.get("id") == item["id"]:
-                        alert = apply_deletion_result(
-                            entry, result, username
-                        )
-                        _save_state_unlocked(
-                            username, state, urgent=bool(alert)
-                        )
-                        break
-
-            if alert:
-                tg_send_text(alert)
+            check_one_deletion(username, item["id"], item["url"])
 
             if index < len(candidates) - 1:
                 time.sleep(DELETE_CHECK_DELAY_SEC)
@@ -1307,11 +1820,12 @@ def account_worker(username):
             if time.time() >= next_check:
                 process_account(username)
 
-                next_check += CHECK_EVERY_SEC
+                interval = next_interval(username)
+                next_check += interval
 
                 # If a check ran long, don't pile up catch-up checks.
                 if next_check <= time.time():
-                    next_check = time.time() + CHECK_EVERY_SEC
+                    next_check = time.time() + interval
 
         except Exception as e:
             print(f"[worker] @{username}: error: {e}", flush=True)
@@ -1441,6 +1955,17 @@ def startup_sequence():
         summary = "⚠️ Saved memory: restore failed, running without it"
         print(f"[memory] restore error: {e}", flush=True)
 
+    load_last_ok()
+
+    with LAST_OK_LOCK:
+        last_seen = max(LAST_OK.values(), default=0)
+
+    offline = time.time() - last_seen
+
+    if last_seen and offline > OFFLINE_NOTICE_SEC:
+        summary += (f"\n⏰ I was offline for about {format_duration(offline)}. "
+                    f"Catching up on what you missed.")
+
     STATE_READY.set()
 
     print(f"[memory] {summary}", flush=True)
@@ -1471,6 +1996,11 @@ def start_background_workers():
     # Copies changed state to Redis every few seconds.
     threading.Thread(
         target=state_sync_worker, daemon=True, name="state-sync"
+    ).start()
+
+    # Saves last-check times and warns if accounts stop working.
+    threading.Thread(
+        target=health_worker, daemon=True, name="health"
     ).start()
 
     # Restore saved state first, then let the workers start, then
