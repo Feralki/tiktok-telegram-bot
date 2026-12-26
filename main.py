@@ -6,17 +6,22 @@ TikTok -> Telegram bot
   * Deleted post: sends a message.
   * If TikTok pushes back it slows down by itself, then speeds up again.
   * After being off, it catches up on what it missed.
+  * Counts the data it sends and slows down before Render's free limit.
 
 Render settings (Environment):
   BOT_TOKEN, CHAT_ID, TIKTOK_USERNAMES (comma separated)
   UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN  (saved memory)
 Optional:
+  ADMIN_KEY                 turns on /check?key=... and /check_deletions?key=...
+  MAX_NEW_VIDEO_AGE_HOURS   default 24
   CHECK_EVERY_SEC   leave out to let the bot pick (see below)
 
 requirements.txt:  flask, requests, yt-dlp
 Start command:     python main.py
 """
 
+import calendar
+import hmac
 import io
 import json
 import os
@@ -32,7 +37,7 @@ from queue import Queue
 
 import requests
 import yt_dlp
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
 
 # ------------------------------------------------------------ settings
 
@@ -44,6 +49,8 @@ USERNAMES = list(dict.fromkeys(
 ))
 REDIS_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
 REDIS_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "").strip()
+ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
+PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL", "")   # set by Render
 REDIS_PREFIX = os.environ.get("REDIS_KEY_PREFIX", "tiktokbot:state:")
 
 TELEGRAM = f"https://api.telegram.org/bot{BOT_TOKEN}"
@@ -60,16 +67,25 @@ CHECK_THREADS = 2
 LIST_SIZE = 12              # newest videos looked at (fits in one request)
 SLOWEST_PACE = 60           # slowest speed when TikTok refuses a lot
 MAX_BACKOFF = 900           # longest wait for an account that keeps failing
-MAX_AGE_HOURS = 24          # older "new" videos are pinned/reshuffled ones
+try:                        # older "new" videos are pinned/reshuffled ones
+    MAX_AGE_HOURS = int(os.environ["MAX_NEW_VIDEO_AGE_HOURS"]) or 10 ** 6
+except (KeyError, ValueError):
+    MAX_AGE_HOURS = 24
 VIDEOS_PER_CATCH_UP = 3     # after downtime: all links, this many videos
 KEEP_PER_ACCOUNT = 500
+
+DATA_LIMIT_GB = 4.5         # Render's free plan includes 5 GB out a month
+DATA_HARD_LIMIT_GB = 4.8    # past this, links only until next month
 
 DOWNLOAD_TRIES = 5
 DOWNLOAD_LIMIT_SEC = 120
 TELEGRAM_MAX_BYTES = 50 * 1024 * 1024
 
-DELETE_GAP = 8              # seconds between routine deletion checks
-DELETE_REPEAT = 600         # don't re-check the same video sooner than this
+SWEEP_EVERY = 600           # look through each account's older videos
+SWEEP_DEPTH = 150           # this many back (15 videos per request)
+DELETE_GAP = 30             # even older videos are opened one at a time
+DELETE_REPEAT = 3600
+LIKELY_AFTER = 30           # errors in a row before "likely deleted"
 VANISHED_REPEAT = 300
 CONFIRM_GAP = 30            # wait between the checks that confirm a deletion
 CONFIRM_TIMES = 3
@@ -97,8 +113,12 @@ VANISHED = Queue()
 DOWNLOADS = Queue()
 RECENT = deque(maxlen=60)
 DOUBLINGS = [0]
+DATA = {"month": "", "bytes": 0.0, "slow": 0, "seen": None}
 STARTED = time.time()
 LAST_FINISHED = [time.time()]
+SWEEP_NOW = threading.Event()
+VISITED = [time.time()]
+LAST_VIDEO = {}
 
 
 def log(tag, text):
@@ -126,6 +146,7 @@ def new_entry(video_id, url, title, announced, video_sent=True):
         "id": video_id, "url": url, "title": title, "deleted": False,
         "announced": announced, "video_sent": video_sent,
         "delivery_attempts": 0, "last_delete_check": time.time(),
+        "unknown_count": 0,
     }
 
 
@@ -147,9 +168,12 @@ def load_memory():
     for attempt in range(5):
         try:
             keys = [REDIS_PREFIX + u for u in USERNAMES]
-            *saved, times = redis("MGET", *keys, REDIS_PREFIX + "__last_ok__")
+            *saved, times, data = redis(
+                "MGET", *keys, REDIS_PREFIX + "__last_ok__",
+                REDIS_PREFIX + "__data__")
             loaded = {u: json.loads(t) for u, t in zip(USERNAMES, saved) if t}
             times = json.loads(times) if times else {}
+            data = json.loads(data) if data else {}
             break
         except Exception as e:
             log("memory", f"load failed, try {attempt + 1}/5: {e}")
@@ -166,6 +190,7 @@ def load_memory():
                 entry = new_entry(str(v["id"]), "", "", True)
                 entry.update(v)
                 VIDEOS[user].append(entry)
+        DATA.update(data)
         LAST_OK.update({u: t for u, t in times.items() if u in VIDEOS})
         CAN_SAVE[0] = True
 
@@ -185,10 +210,12 @@ def save_memory(everything=False):
             if VIDEOS[u]:
                 pairs += [REDIS_PREFIX + u, json.dumps(VIDEOS[u])]
         times = json.dumps(LAST_OK)
+        data = json.dumps({k: DATA[k] for k in ("month", "bytes")})
     if not users and not everything:
         return
     try:
-        redis("MSET", *pairs, REDIS_PREFIX + "__last_ok__", times)
+        redis("MSET", *pairs, REDIS_PREFIX + "__last_ok__", times,
+              REDIS_PREFIX + "__data__", data)
     except Exception:
         with LOCK:
             UNSAVED.update(users)
@@ -255,12 +282,12 @@ class VideoForm:
         return iter(self.read, b"")
 
 
-def send_video(path, caption):
+def send_video(path, caption, details=None):
     try:
         with open(path, "rb") as f:
             form = VideoForm(f, {
                 "chat_id": CHAT_ID, "caption": caption[:1000],
-                "supports_streaming": "true",
+                "supports_streaming": "true", **(details or {}),
             })
             reply = requests.post(
                 TELEGRAM + "/sendVideo", data=form, timeout=180,
@@ -314,14 +341,14 @@ class TikTok:
                 pass
         self.session, self.uses = None, 0
 
-    def newest(self, user):
-        """The newest videos: 1 request (2 the first time)."""
+    def newest(self, user, size=LIST_SIZE):
+        """The newest videos: 1 request per 15 (plus 1 the first time)."""
         known_id = ACCOUNT_ID.get(user)
         url = (f"tiktokuser:{known_id}" if known_id
                else f"https://www.tiktok.com/@{user}")
         entries = self.run(lambda s: list(islice(
             s.extract_info(url, download=False, process=False)["entries"],
-            LIST_SIZE,
+            size,
         )))
         videos = []
         for e in entries:
@@ -355,7 +382,8 @@ class TikTok:
 # ---------------------------------------------------------------- pace
 
 def pace():
-    return min(max(CHECK_EVERY, SLOWEST_PACE), CHECK_EVERY * 2 ** DOUBLINGS[0])
+    steps = max(DOUBLINGS[0], DATA["slow"])
+    return min(max(CHECK_EVERY, SLOWEST_PACE), CHECK_EVERY * 2 ** steps)
 
 
 def next_wait(user):
@@ -370,7 +398,7 @@ def record(worked):
     refused = RECENT.count(False) / len(RECENT)
     before = pace()
     if len(RECENT) >= 20 and refused > 0.2:
-        if before < SLOWEST_PACE:
+        if CHECK_EVERY * 2 ** DOUBLINGS[0] < SLOWEST_PACE:
             DOUBLINGS[0] += 1
         RECENT.clear()
     elif len(RECENT) == RECENT.maxlen and DOUBLINGS[0] and refused < 0.1:
@@ -384,6 +412,58 @@ def blocked():
     failing = sum(f >= 2 for f in FAILS.values())
     return (time.time() < DELETE_PAUSED_UNTIL[0]
             or failing * 2 >= len(USERNAMES))
+
+
+# ---------------------------------------------------------- data limit
+
+ESTIMATE = [0]      # used only if the real counter can't be read
+
+
+def bytes_sent():
+    """Everything this server has sent out, from Linux's own counter."""
+    try:
+        with open("/proc/net/dev") as f:
+            total = sum(int(line.split(":")[1].split()[8])
+                        for line in f if ":" in line
+                        and line.split(":")[0].strip() != "lo")
+        if total:
+            return total
+    except Exception:
+        pass
+    return ESTIMATE[0]
+
+
+def month_now(now=None):
+    """This month's name, and how much of it has gone (0 to 1)."""
+    t = time.gmtime(now)
+    days = calendar.monthrange(t.tm_year, t.tm_mon)[1]
+    gone = (t.tm_mday - 1 + t.tm_hour / 24 + t.tm_min / 1440) / days
+    return time.strftime("%Y-%m", t), gone
+
+
+def count_data(now=None):
+    """Full speed all month; slows only once the limit is nearly reached."""
+    month, gone = month_now(now)
+    limit = DATA_LIMIT_GB * 1e9
+    sent = bytes_sent()
+    with LOCK:
+        if not DATA["month"]:
+            # First ever run: a careful guess at what's been used so far.
+            DATA.update(month=month, bytes=min(3e9, limit * gone))
+        elif DATA["month"] != month:
+            DATA.update(month=month, bytes=0.0)
+        if DATA["seen"] is not None and sent >= DATA["seen"]:
+            DATA["bytes"] += sent - DATA["seen"]
+        elif DATA["seen"] is None:
+            DATA["bytes"] += sent
+        DATA["seen"] = sent
+
+        before, old = pace(), DATA["slow"]
+        DATA["slow"] = 4 if DATA["bytes"] > limit else 0
+        after = pace()
+    if DATA["slow"] != old and after != before:
+        log("data", f"{DATA['bytes'] / 1e9:.2f} GB used this month; now "
+                    f"checking every {after}s")
 
 
 # ---------------------------------------------------------- new videos
@@ -432,18 +512,22 @@ def handle_list(user, videos):
 
     all_sent = True
     for place, v in reversed(list(enumerate(fresh))):   # oldest first
-        if not send_text(caption_for(user, v)):
-            all_sent = False
-            continue
         with_video = place < VIDEOS_PER_CATCH_UP
-        with LOCK:
-            VIDEOS[user].append(new_entry(
-                v["id"], v["url"], v["title"], True, not with_video))
-            UNSAVED.add(user)
-        log("new", f"@{user} {v['id']}: link sent, "
-                   f"{age_hours(v['id']) * 3600:.0f}s after it was made")
+        entry = new_entry(v["id"], v["url"], v["title"], True, not with_video)
+        job = {"user": user, "video": entry, "link": threading.Event(),
+               "link_ok": False}
         if with_video:
-            DOWNLOADS.put((user, v["id"]))
+            DOWNLOADS.put(job)              # don't wait for the link to send
+        job["link_ok"] = send_text(caption_for(user, v))
+        if job["link_ok"]:
+            with LOCK:
+                VIDEOS[user].append(entry)
+                UNSAVED.add(user)
+            log("new", f"@{user} {v['id']}: link sent, "
+                       f"{age_hours(v['id']) * 3600:.0f}s after it was made")
+        else:
+            all_sent = False                # tried again on the next check
+        job["link"].set()
 
     if all_sent:
         with LOCK:
@@ -479,6 +563,7 @@ def check_loop():
             if FAILS[user] and FAILS[user] % 3 == 0:
                 ACCOUNT_ID.pop(user, None)
             record(bool(videos))
+            ESTIMATE[0] += 3000
             DUE[user] = max(begun + next_wait(user), time.time() + 1)
 
         if videos:
@@ -496,10 +581,6 @@ def check_loop():
 
 # ----------------------------------------------------------- downloads
 
-def find_entry(user, video_id):
-    return next((v for v in VIDEOS[user] if v["id"] == video_id), None)
-
-
 def download(url, folder):
     stop_at = time.time() + DOWNLOAD_LIMIT_SEC
 
@@ -512,33 +593,43 @@ def download(url, folder):
         format="best[ext=mp4]/best", progress_hooks=[give_up_if_slow],
     )
     try:
-        tool.run(lambda s: s.extract_info(url, download=True))
+        info = tool.run(lambda s: s.extract_info(url, download=True)) or {}
     finally:
         tool.close()
     files = [f for f in os.listdir(folder)
              if f.endswith((".mp4", ".webm", ".mkv"))]
     if not files:
         raise RuntimeError("no video file (photo post?)")
-    return os.path.join(folder, files[0])
+    # Lets Telegram play it smoothly and in the right shape straight away.
+    details = {k: int(info[k]) for k in ("duration", "width", "height")
+               if info.get(k)}
+    return os.path.join(folder, files[0]), details
 
 
 def deliver_next():
-    user, video_id = DOWNLOADS.get()
-    with LOCK:
-        video = find_entry(user, video_id)
-        if not video or video["deleted"] or video["video_sent"]:
-            return
-        video["delivery_attempts"] += 1
-        tries = video["delivery_attempts"]
+    job = DOWNLOADS.get()
+    user, video = job["user"], job["video"]
+    if video["deleted"] or video["video_sent"]:
+        return
+    video["delivery_attempts"] += 1
+    tries = video["delivery_attempts"]
 
     begun, folder, reason, final = time.time(), tempfile.mkdtemp(), "", False
     try:
-        path = download(video["url"], folder)
+        path, details = download(video["url"], folder)
+        downloaded = time.time() - begun
         size = os.path.getsize(path)
+        ESTIMATE[0] += size
+        job["link"].wait(90)
+        if not job["link_ok"]:
+            return                          # the next check starts again
         if size > TELEGRAM_MAX_BYTES:
             reason = f"it's {size / 1048576:.0f} MB, over Telegram's 50 MB limit"
             final = True
-        elif not send_video(path, caption_for(user, video)):
+        elif DATA["bytes"] + size > DATA_HARD_LIMIT_GB * 1e9:
+            reason = "this month's free data is nearly used up"
+            final = True
+        elif not send_video(path, caption_for(user, video), details):
             reason = "Telegram didn't accept it"
     except Exception as e:
         reason = str(e).strip().splitlines()[0][:160] if str(e) else "error"
@@ -546,18 +637,28 @@ def deliver_next():
         shutil.rmtree(folder, ignore_errors=True)
 
     if not reason:
-        log("video", f"@{user} {video_id}: sent in {time.time() - begun:.0f}s")
+        total = age_hours(video["id"]) * 3600
+        LAST_VIDEO.update(
+            account=user, size_mb=round(size / 1e6, 1),
+            download_sec=round(downloaded, 1),
+            download_and_send_sec=round(time.time() - begun, 1),
+            seconds_after_it_was_made=round(total))
+        log("video", f"@{user} {video['id']}: {size / 1e6:.1f} MB, downloaded "
+                     f"in {downloaded:.1f}s, sent by {time.time() - begun:.1f}s"
+                     f"; {total:.0f}s after it was made")
     else:
-        log("video", f"@{user} {video_id}: try {tries} failed: {reason}")
+        log("video", f"@{user} {video['id']}: try {tries} failed: {reason}")
 
     if reason and not final and tries < DOWNLOAD_TRIES:
-        timer = threading.Timer(15 * tries, DOWNLOADS.put, [(user, video_id)])
+        timer = threading.Timer(5 * tries, DOWNLOADS.put, [job])
         timer.daemon = True
         timer.start()
         return
     if reason:
-        send_text(f"⚠️ Couldn't send the video from @{user} ({reason}). "
-                  f"Here's the link:\n{video['url']}")
+        job["link"].wait(90)
+        if job["link_ok"]:
+            send_text(f"⚠️ Couldn't send the video from @{user} ({reason}). "
+                      f"Here's the link:\n{video['url']}")
     with LOCK:
         video["video_sent"] = True
         UNSAVED.add(user)
@@ -584,42 +685,105 @@ def find_vanished(user, videos):
                               f"checking")
 
 
-def is_gone(tiktok, user, video):
+def judge(tiktok, user, video):
     """
-    True only if the video is refused several times while another video
-    from the same account opens fine. That rules out a block.
+    Returns "gone", "there", "blocked" or "unknown".
+
+    Gone = refused several times while another video from the same account
+    opens fine, because TikTok refuses blocked visitors the same way.
     """
     answer = tiktok.look_at(video["url"])
-    if answer not in ("refused", "private") or video["id"] in LISTED[user]:
-        return False
+    if answer == "open" or video["id"] in LISTED[user]:
+        return "there"
+    if answer == "unknown":
+        return "unknown"
     if not LISTED[user]:
-        return False
+        return "blocked"
     other = max(LISTED[user], key=int)
     if tiktok.look_at(f"https://www.tiktok.com/@{user}/video/{other}") \
             != "open":
         DELETE_PAUSED_UNTIL[0] = time.time() + MAX_BACKOFF
         log("delete", "other videos are refused too, so it's a block; "
                       "pausing deletion checks")
-        return False
+        return "blocked"
     for _ in range(CONFIRM_TIMES - 1):
         time.sleep(CONFIRM_GAP)
-        if tiktok.look_at(video["url"]) not in ("refused", "private"):
-            return False
-    return video["id"] not in LISTED[user]
+        answer = tiktok.look_at(video["url"])
+        if answer not in ("refused", "private"):
+            return "there" if answer == "open" else "unknown"
+    return "there" if video["id"] in LISTED[user] else "gone"
 
 
 def check_deletion(tiktok, user, video):
     video["last_delete_check"] = time.time()
-    if video["deleted"] or not is_gone(tiktok, user, video):
+    if video["deleted"]:
         return
-    if send_text(f"🗑️ Video deleted by @{user} (or made private)\n"
-                 f"{video['title']}\n{video['url']}"):
+    verdict = judge(tiktok, user, video)
+    errors = video.get("unknown_count", 0)
+    if verdict == "there":
+        video["unknown_count"] = 0
+        return
+    if verdict == "unknown" and not blocked():
+        video["unknown_count"] = errors + 1
+    if verdict == "gone":
+        message = f"🗑️ Video deleted by @{user} (or made private)"
+    elif video["unknown_count"] >= LIKELY_AFTER:
+        message = (f"🗑️ Video likely deleted by @{user} (not confirmed, it "
+                   f"just keeps giving errors)")
+    else:
+        return
+    with LOCK:
+        if video["deleted"]:
+            return
+        video["deleted"] = True             # stops a second message
+    if send_text(f"{message}\n{video['title']}\n{video['url']}"):
         with LOCK:
-            video["deleted"] = True
             UNSAVED.add(user)
-        log("delete", f"@{user} {video['id']}: deleted, message sent")
+        log("delete", f"@{user} {video['id']}: {verdict}, message sent")
+    else:
+        video["deleted"] = False            # tried again later
 
 
+def sweep_next():
+    """
+    Compares everything announced with the account's own list. One request
+    covers 15 videos, so this is far lighter than opening each one.
+    """
+    for user in USERNAMES:
+        SWEEP_NOW.wait(SWEEP_EVERY / len(USERNAMES))
+        with LOCK:
+            watched = [v for v in VIDEOS[user] if v["announced"]
+                       and not v["deleted"] and v["url"] and v["id"].isdigit()]
+            if not watched:
+                continue
+            oldest = min(int(v["id"]) for v in watched)
+            newer = sum(v["id"].isdigit() and int(v["id"]) >= oldest
+                        for v in VIDEOS[user])
+        if blocked():
+            continue
+        try:
+            listed = {v["id"] for v in SWEEP_TOOL.newest(
+                user, min(SWEEP_DEPTH, newer + 15))}
+        except Exception as e:
+            log("delete", f"@{user}: couldn't look back ({str(e)[:100]})")
+            continue
+        if len(listed) < 5:
+            continue
+        reach = sorted(map(int, listed), reverse=True)[-4]
+        missing, now = [], time.time()
+        for v in watched:
+            if v["id"] in listed:
+                v["last_delete_check"], v["unknown_count"] = now, 0
+            elif int(v["id"]) > reach:
+                missing.append(v)
+        log("delete", f"@{user}: looked back over {len(listed)} videos, "
+                      f"{len(missing)} missing")
+        for v in missing[-5:]:
+            check_deletion(SWEEP_TOOL, user, v)
+    SWEEP_NOW.clear()
+
+
+SWEEP_TOOL = TikTok(sleep_interval_requests=1)
 VANISHED_TOOL, ROUTINE_TOOL = TikTok(), TikTok()
 
 
@@ -655,7 +819,7 @@ WARNED = set()
 def save_next():
     time.sleep(3)
     now = time.time()
-    if now - SAVED_AT["all"] > 1800:
+    if now - SAVED_AT["all"] > 3600:
         save_memory(everything=True)
         SAVED_AT["all"] = SAVED_AT["times"] = now
     elif UNSAVED:
@@ -663,13 +827,16 @@ def save_next():
     elif CAN_SAVE[0] and now - SAVED_AT["times"] > 300:
         with LOCK:
             times = json.dumps(LAST_OK)
-        redis("SET", REDIS_PREFIX + "__last_ok__", times)
+            data = json.dumps({k: DATA[k] for k in ("month", "bytes")})
+        redis("MSET", REDIS_PREFIX + "__last_ok__", times,
+              REDIS_PREFIX + "__data__", data)
         SAVED_AT["times"] = now
 
 
 def watch_next():
     time.sleep(30)
     now = time.time()
+    count_data()
 
     if now - LAST_FINISHED[0] > FROZEN_AFTER:
         log("error", "checks are frozen; restarting")
@@ -699,6 +866,16 @@ def watch_next():
         WARNED.update(stuck)
 
 
+def stay_awake_next():
+    """
+    Render's free plan sleeps after 15 minutes without a visit. If
+    cron-job.org hasn't come by for 9, the bot visits itself.
+    """
+    time.sleep(60)
+    if PUBLIC_URL and time.time() - VISITED[0] > 540:
+        requests.get(PUBLIC_URL, timeout=30)
+
+
 def how_long(seconds):
     if seconds >= 172800:
         return f"{seconds / 86400:.0f} days"
@@ -719,7 +896,10 @@ def begin():
             for v in VIDEOS[u]:              # unfinished downloads
                 if (not v["video_sent"] and not v["deleted"]
                         and age_hours(v["id"]) < 72):
-                    DOWNLOADS.put((u, v["id"]))
+                    done = threading.Event()
+                    done.set()
+                    DOWNLOADS.put({"user": u, "video": v, "link": done,
+                                   "link_ok": True})
     LAST_FINISHED[0] = time.time()
     READY.set()
     log("start", summary)
@@ -745,7 +925,30 @@ app = Flask(__name__)
 
 @app.get("/")
 def home():
+    VISITED[0] = time.time()
     return "ok"
+
+
+def allowed():
+    given = request.args.get("key", "")
+    return ADMIN_KEY and hmac.compare_digest(given.encode(), ADMIN_KEY.encode())
+
+
+@app.get("/check")
+def check_now():
+    if not allowed():
+        return "forbidden", 403
+    with LOCK:
+        DUE.update({u: 0 for u in USERNAMES if FAILS[u] < 2})
+    return jsonify({"status": "checking now", "accounts": USERNAMES})
+
+
+@app.get("/check_deletions")
+def check_deletions_now():
+    if not allowed():
+        return "forbidden", 403
+    SWEEP_NOW.set()
+    return jsonify({"status": "looking for deleted videos now"})
 
 
 @app.get("/health")
@@ -754,6 +957,10 @@ def health():
     with LOCK:
         return jsonify({
             "checking_every_sec": pace(),
+            "data_counted_this_month_gb": round(DATA["bytes"] / 1e9, 3),
+            "data_sent_since_restart_mb": round(bytes_sent() / 1e6, 2),
+            "last_video_sent": LAST_VIDEO,
+            "running_for_minutes": round((now - STARTED) / 60),
             "seconds_since_last_good_check": {
                 u: round(now - LAST_OK[u]) if u in LAST_OK else None
                 for u in USERNAMES},
@@ -763,8 +970,9 @@ def health():
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, shut_down)
     jobs = [check_loop] * CHECK_THREADS + [
-        forever(f) for f in (deliver_next, vanished_next, routine_next,
-                             save_next, watch_next)]
+        forever(f) for f in (deliver_next, deliver_next, vanished_next,
+                             sweep_next, routine_next, save_next, watch_next,
+                             stay_awake_next)]
     for job in jobs + [begin]:
         threading.Thread(target=job, daemon=True).start()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)),
