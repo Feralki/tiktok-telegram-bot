@@ -1,0 +1,34 @@
+name: Wake the bot
+on:
+  schedule:
+    - cron: "3-58/5 * * * *"
+  workflow_dispatch:
+permissions:
+  actions: write
+concurrency: wake
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Visit the bot until it answers
+        env:
+          URL: https://tiktok-telegram-bot-0lub.onrender.com/
+        run: |
+          for try in 1 2 3 4 5 6; do
+            answer=$(curl -sL --max-time 90 "$URL" || true)
+            if [ "$answer" = "ok" ]; then
+              echo "The bot is awake (try $try)"
+              exit 0
+            fi
+            echo "Try $try: no answer yet"
+            sleep 15
+          done
+          echo "The bot did not wake up"
+          exit 1
+      - name: Stop GitHub switching this off after 60 days
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/wake.yml/enable"
